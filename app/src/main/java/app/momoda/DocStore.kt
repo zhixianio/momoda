@@ -44,6 +44,9 @@ class DocStore(private val context: Context) {
         onLocalChange?.invoke()
     }
 
+    /** 外部导入了一份新文档：只把本地改动计数 +1，让同步知道有新内容。 */
+    fun noteExternalImport() = changed()
+
     /** 所有文档，含子文件夹，最近修改的在前。范围和同步一样：不含以点开头的目录（回收站等）和 fonts/。 */
     fun list(): List<File> = dir.walkTopDown()
         .onEnter { it == dir || (!it.name.startsWith(".") && !(it.parentFile == dir && it.name == "fonts")) }
@@ -51,10 +54,16 @@ class DocStore(private val context: Context) {
         .sortedByDescending { it.lastModified() }
         .toList()
 
-    /** 文档相对文档目录的路径，例如 `notes/1104/会议.md`；根目录下的就是文件名。 */
-    fun key(file: File): String = file.relativeTo(dir).invariantSeparatorsPath
+    /** 文档相对文档目录的路径，例如 `notes/1104/会议.md`；根目录下的就是文件名。
+     *  目录外的外部文件用 `@ext:` + 绝对路径作 key，避免 `../` 污染偏好设置。 */
+    fun key(file: File): String =
+        if (isInside(file)) file.relativeTo(dir).invariantSeparatorsPath else "@ext:${file.absolutePath}"
 
-    fun fileFor(key: String): File = File(dir, key)
+    /** 是否位于文档目录 [dir] 之内（true=墨墨打自己的文档，false=外部原地打开的文件）。 */
+    fun isInside(file: File): Boolean = file.startsWith(dir)
+
+    fun fileFor(key: String): File =
+        if (key.startsWith("@ext:")) File(key.removePrefix("@ext:")) else File(dir, key)
 
     /** 文档所在的文件夹（相对路径，根目录是空字符串）。 */
     fun folderOf(file: File): String = file.parentFile?.relativeTo(dir)?.invariantSeparatorsPath.orEmpty()
@@ -267,7 +276,7 @@ class DocStore(private val context: Context) {
     fun mostRecent(): File? = list().firstOrNull { it != File(dir, Prompts.FILE_NAME) }
 
     fun openLastOrCreate(): File {
-        val file = lastDocName?.let { File(dir, it) }?.takeIf { it.isFile }
+        val file = lastDocName?.let { fileFor(it) }?.takeIf { it.isFile }
             ?: mostRecent()
             ?: (if (welcomed) null else createWelcome())
             ?: create()

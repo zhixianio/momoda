@@ -17,10 +17,12 @@ import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
+import android.provider.DocumentsContract
 import android.provider.Settings
 import android.text.Editable
 import android.text.TextUtils
@@ -39,6 +41,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -169,7 +172,9 @@ class MainActivity : Activity() {
         // 冷启动就回不到上次的光标位置
         editor.requestFocus()
         val tViews = SystemClock.uptimeMillis()
-        open(store.openLastOrCreate())
+        val incoming = intent?.data
+        val target = if (incoming != null) openExternal(incoming) else store.openLastOrCreate()
+        open(target)
         val tOpen = SystemClock.uptimeMillis()
         Log.i("momoda", "startup: sinceProcess=${tStart - Process.getStartUptimeMillis()}ms store=${tStore - tStart}ms views=${tViews - tStore}ms open=${tOpen - tViews}ms")
 
@@ -195,6 +200,68 @@ class MainActivity : Activity() {
         if (!store.isPublic && !store.askedForAccess) handler.post { askForStorageAccess() }
         runCatching { getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(networkCallback) }
     }
+
+    /** singleTask：App 在后台时从文件管理器点开 .md 走这里，而不是 onCreate。 */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.data?.let { uri ->
+            if (::doc.isInitialized) leaveCurrent()
+            open(openExternal(uri))
+        }
+    }
+
+    /**
+     * 从外部 ACTION_VIEW 的 Uri 打开 .md：
+     * - 能解析出真实文件路径时**原地打开**（直接读写原文件，不复制、不改动文件名）；
+     * - 解析不出真实路径（如某些 FileProvider 的 content://）才退回到 imported 子文件夹的副本。
+     */
+    private fun openExternal(uri: Uri): File =
+        resolveRealFile(uri) ?: importUri(uri)
+
+    /** 尽量把 Uri 还原成真实可读写的文件：file:// 直接取； SAF 的 content:// 解析 DocumentId。 */
+    private fun resolveRealFile(uri: Uri): File? {
+        if (uri.scheme == "file") return uri.path?.let(::File)?.takeIf { it.isFile }
+        if (uri.scheme == "content") {
+            val id = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return null
+            // Downloads provider 的 raw:/storage/... 直接就是真实路径
+            if (id.startsWith("raw:")) return File(id.removePrefix("raw:")).takeIf { it.isFile }
+            // 外部存储 SAF（primary:Documents/xxx.md），在 MANAGE_EXTERNAL_STORAGE 下可解析
+            val colon = id.indexOf(':')
+            if (colon > 0) {
+                val storage = id.substring(0, colon)
+                val rel = id.substring(colon + 1)
+                val root = if (storage == "primary") Environment.getExternalStorageDirectory()
+                           else File("/storage/$storage")
+                return File(root, rel).takeIf { it.isFile }
+            }
+        }
+        return null
+    }
+
+    /** 兜底：把无法解析真实路径的 Uri 导入一份 .md 到文档目录的 imported 子文件夹。 */
+    private fun importUri(uri: Uri): File {
+        val rawName = queryDisplayName(uri) ?: "imported.md"
+        var name = rawName.substringAfterLast('/').ifBlank { "imported.md" }
+        if (!name.endsWith(".md", ignoreCase = true)) name += ".md"
+        val folder = File(store.dir, "imported").apply { mkdirs() }
+        val dest = File(folder, Titles.uniqueFileName(name.substringBeforeLast(".md")) { File(folder, it).exists() })
+        when (uri.scheme) {
+            "file" -> File(uri.path ?: error("file uri 无路径")).copyTo(dest, overwrite = true)
+            else -> contentResolver.openInputStream(uri)!!.use { input ->
+                FileOutputStream(dest).use { out -> input.copyTo(out) }
+            }
+        }
+        store.saveCursor(dest, 0) // 导入的是既有笔记，首次打开从开头看起
+        store.noteExternalImport()
+        return dest
+    }
+
+    private fun queryDisplayName(uri: Uri): String? =
+        contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val i = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+            if (i >= 0 && c.moveToFirst()) c.getString(i) else null
+        }
 
     private fun buildLayout() {
         val dp = { v: Int -> editor.dp(v) }
@@ -303,8 +370,8 @@ class MainActivity : Activity() {
         eink.leave()
         handler.removeCallbacks(clockRunnable)
         save()
-        // 离开 App 也算“离开文档”：文件名跟上标题
-        doc = store.syncNameWithTitle(doc, editor.text.toString(), docFollowsTitle)
+        // 离开 App 也算“离开文档”：文件名跟上标题（外部文件不改原名）
+        if (store.isInside(doc)) doc = store.syncNameWithTitle(doc, editor.text.toString(), docFollowsTitle)
         store.lastDocName = store.key(doc)
         // 有改动就马上传，不管上次同步是多久以前：合上 Chromebook、切去别的 App，字都先到 GitHub。
         // 没改动时只是为了拿别处的新内容，2 分钟内同步过就不用了
@@ -361,20 +428,25 @@ class MainActivity : Activity() {
         doc = file
         store.lastDocName = store.key(file)
         val text = store.read(file)
-        docFollowsTitle = store.namedByMomoda(file, text)
+        docFollowsTitle = store.isInside(file) && store.namedByMomoda(file, text)
         editor.load(text)
         dirty = false
         val c = store.cursorOf(file)
-        editor.setSelection(if (c in 0..editor.text.length) c else editor.text.length)
+        // 无记录/越界时：外部文件默认从开头看起，内部文档保持原设计（末尾续写）
+        val pos = if (c in 0..editor.text.length) c
+                  else if (!store.isInside(file)) 0
+                  else editor.text.length
+        editor.setSelection(pos)
         if (::vim.isInitialized) {
             if (store.isEmptyDoc(editor.text.toString())) vim.startInsert() else vim.afterExternalChange()
         }
         refreshChrome()
     }
 
-    /** 返回离开后的文件；空文档会被删掉，返回 null。 */
+    /** 返回离开后的文件；空文档会被删掉，返回 null。外部文件只保存，绝不删除或改名。 */
     private fun leaveCurrent(): File? {
         save()
+        if (!store.isInside(doc)) return doc
         val text = editor.text.toString()
         if (store.isEmptyDoc(text) && store.list().size > 1) {
             store.delete(doc)
@@ -433,7 +505,7 @@ class MainActivity : Activity() {
     private fun newDoc() = open(store.create())
 
     private fun switchToPrevious() {
-        val prev = store.previousDocName?.let { File(store.dir, it) }?.takeIf { it.exists() && it != doc }
+        val prev = store.previousDocName?.let { store.fileFor(it) }?.takeIf { it.exists() && it != doc }
         if (prev == null) { toast("没有上一篇"); return }
         open(prev)
     }
@@ -830,6 +902,7 @@ class MainActivity : Activity() {
     }
 
     private fun deleteDoc() {
+        if (!store.isInside(doc)) { toast("外部文件请到原位置删除"); return }
         // 先保存：回收站里应当是删除时屏幕上的样子，包括最后 800ms 内打的字
         save()
         if (dirty) { toast("保存失败，暂不删除"); return }
@@ -842,7 +915,7 @@ class MainActivity : Activity() {
 
     /** 当前文档被删掉之后打开哪篇：删除前看的上一篇；没有的话最近修改的正文（不是 prompts.md）。 */
     private fun docAfterRemoving(removed: File): File =
-        store.previousDocName?.let { File(store.dir, it) }?.takeIf { it.exists() && it != removed }
+        store.previousDocName?.let { store.fileFor(it) }?.takeIf { it.exists() && it != removed }
             ?: store.mostRecent() ?: store.create()
 
     private fun wrap(marker: String) {
