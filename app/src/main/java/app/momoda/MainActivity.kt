@@ -23,6 +23,7 @@ import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.Settings
 import android.text.Editable
 import android.text.TextUtils
@@ -235,10 +236,21 @@ class MainActivity : Activity() {
         return resolved ?: importUri(uri)
     }
 
-    /** 尽量把 Uri 还原成真实可读写的文件：file:// 直接取； SAF 的 content:// 解析 DocumentId。 */
+    /** 尽量把 Uri 还原成真实可读写的文件：file:// 直接取；content:// 先查 MediaStore 的 _data，再试 SAF 的 DocumentId。 */
     private fun resolveRealFile(uri: Uri): File? {
         if (uri.scheme == "file") return uri.path?.let(::File)?.takeIf { it.isFile }
         if (uri.scheme == "content") {
+            // MediaStore（content://media/external/file/429）：不是 DocumentsProvider，getDocumentId 会抛异常；
+            // 直接查 _data 列拿到真实路径（Android 10/11 上需要 MANAGE_EXTERNAL_STORAGE，本应用已申请）
+            if (uri.authority == MediaStore.AUTHORITY) {
+                val data = runCatching {
+                    contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use { c ->
+                        val i = c.getColumnIndex(MediaStore.MediaColumns.DATA)
+                        if (i >= 0 && c.moveToFirst()) c.getString(i) else null
+                    }
+                }.getOrNull()
+                if (!data.isNullOrBlank()) return File(data).takeIf { it.isFile }
+            }
             val id = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return null
             // Downloads provider 的 raw:/storage/... 直接就是真实路径
             if (id.startsWith("raw:")) return File(id.removePrefix("raw:")).takeIf { it.isFile }
