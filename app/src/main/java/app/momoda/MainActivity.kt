@@ -172,7 +172,8 @@ class MainActivity : Activity() {
         // 冷启动就回不到上次的光标位置
         editor.requestFocus()
         val tViews = SystemClock.uptimeMillis()
-        val incoming = intent?.data
+        val incoming = intent?.data?.takeIf { isMarkdownUri(it) }
+        if (intent?.data != null && incoming == null) toast("只支持打开 .md 文件")
         val target = if (incoming != null) openExternal(incoming) else store.openLastOrCreate()
         open(target)
         val tOpen = SystemClock.uptimeMillis()
@@ -206,9 +207,20 @@ class MainActivity : Activity() {
         super.onNewIntent(intent)
         setIntent(intent)
         intent.data?.let { uri ->
+            if (!isMarkdownUri(uri)) { toast("只支持打开 .md 文件"); return }
             if (::doc.isInitialized) leaveCurrent()
             open(openExternal(uri))
         }
+    }
+
+    /**
+     * 放宽 intent-filter 的 MIME（含 application/octet-stream）后，必须按文件名后缀再校验一次，
+     * 避免把 zip/bin 等未知类型文件误当笔记打开。file:// 看路径，content:// 查 DisplayName。
+     */
+    private fun isMarkdownUri(uri: Uri): Boolean {
+        val name = if (uri.scheme == "file") uri.path?.substringAfterLast('/')
+                   else queryDisplayName(uri) ?: uri.lastPathSegment
+        return name?.endsWith(".md", ignoreCase = true) == true
     }
 
     /**
@@ -216,8 +228,12 @@ class MainActivity : Activity() {
      * - 能解析出真实文件路径时**原地打开**（直接读写原文件，不复制、不改动文件名）；
      * - 解析不出真实路径（如某些 FileProvider 的 content://）才退回到 imported 子文件夹的副本。
      */
-    private fun openExternal(uri: Uri): File =
-        resolveRealFile(uri) ?: importUri(uri)
+    private fun openExternal(uri: Uri): File {
+        val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
+        val resolved = resolveRealFile(uri)
+        Log.i("momoda", "外部打开 uri=$uri, docId=$docId, mime=${intent?.type}, resolved=${resolved?.absolutePath}")
+        return resolved ?: importUri(uri)
+    }
 
     /** 尽量把 Uri 还原成真实可读写的文件：file:// 直接取； SAF 的 content:// 解析 DocumentId。 */
     private fun resolveRealFile(uri: Uri): File? {
@@ -231,8 +247,12 @@ class MainActivity : Activity() {
             if (colon > 0) {
                 val storage = id.substring(0, colon)
                 val rel = id.substring(colon + 1)
-                val root = if (storage == "primary") Environment.getExternalStorageDirectory()
-                           else File("/storage/$storage")
+                // 华为「文档」分类的 home: 前缀，真实根目录是 /storage/emulated/0/documents/
+                val root = when (storage) {
+                    "primary" -> Environment.getExternalStorageDirectory()
+                    "home" -> File(Environment.getExternalStorageDirectory(), "documents")
+                    else -> File("/storage/$storage")
+                }
                 return File(root, rel).takeIf { it.isFile }
             }
         }
@@ -257,11 +277,12 @@ class MainActivity : Activity() {
         return dest
     }
 
-    private fun queryDisplayName(uri: Uri): String? =
+    private fun queryDisplayName(uri: Uri): String? = runCatching {
         contentResolver.query(uri, null, null, null, null)?.use { c ->
             val i = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
             if (i >= 0 && c.moveToFirst()) c.getString(i) else null
         }
+    }.getOrNull()
 
     private fun buildLayout() {
         val dp = { v: Int -> editor.dp(v) }
