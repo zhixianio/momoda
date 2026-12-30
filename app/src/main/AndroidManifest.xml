@@ -47,12 +47,13 @@
                 <data android:mimeType="text/*" />
                 <data android:mimeType="application/octet-stream" />
             </intent-filter>
-            <!-- 2) file://（旧式文件管理器）：不限 MIME，只按 .md 后缀匹配 -->
+            <!-- 2) file://（旧式文件管理器）：按 .md 后缀匹配；声明 */* 才能接收带 MIME 的 Intent -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:scheme="file" android:host="*" android:pathPattern=".*\\.md" />
                 <data android:scheme="file" android:host="*" android:pathPattern=".*\\.MD" />
+                <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
 

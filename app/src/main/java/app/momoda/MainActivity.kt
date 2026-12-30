@@ -42,7 +42,6 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
-import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -173,10 +172,15 @@ class MainActivity : Activity() {
         // 冷启动就回不到上次的光标位置
         editor.requestFocus()
         val tViews = SystemClock.uptimeMillis()
-        val incoming = intent?.data?.takeIf { isMarkdownUri(it) }
-        if (intent?.data != null && incoming == null) toast("只支持打开 .md 文件")
-        val target = if (incoming != null) openExternal(incoming) else store.openLastOrCreate()
-        open(target)
+        // 只处理本次启动带来的外部打开；Activity 重建或从最近任务恢复时不重放旧 intent
+        val fromHistory = (intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        val viewUri = if (savedInstanceState == null && !fromHistory) intent?.data else null
+        val incoming = viewUri?.takeIf { isMarkdownUri(it) }
+        if (viewUri != null && incoming == null) toast("只支持打开 .md 文件")
+        val opened = incoming?.let { openExternal(it) }
+        if (incoming != null && opened == null) toastCannotOpenExternal()
+        open(opened ?: store.openLastOrCreate())
+        if (viewUri != null) clearViewIntent()
         val tOpen = SystemClock.uptimeMillis()
         Log.i("momoda", "startup: sinceProcess=${tStart - Process.getStartUptimeMillis()}ms store=${tStore - tStart}ms views=${tViews - tStore}ms open=${tOpen - tViews}ms")
 
@@ -207,11 +211,30 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        intent.data?.let { uri ->
-            if (!isMarkdownUri(uri)) { toast("只支持打开 .md 文件"); return }
-            if (::doc.isInitialized) leaveCurrent()
-            open(openExternal(uri))
+        val uri = intent.data ?: return
+        if (!isMarkdownUri(uri)) {
+            toast("只支持打开 .md 文件")
+            clearViewIntent()
+            return
         }
+        val file = openExternal(uri)
+        clearViewIntent()
+        if (file == null) {
+            toastCannotOpenExternal()
+            return
+        }
+        open(file)
+    }
+
+    /** 消费过的 intent.data 清掉，避免后续重建/恢复时再次当成新的外部打开请求。 */
+    private fun clearViewIntent() {
+        val current = intent ?: return
+        if (current.data != null) setIntent(Intent(current).apply { data = null })
+    }
+
+    /** 取不到真实路径时给出可操作的提示：把文件复制到墨墨打的文档目录里再打开。 */
+    private fun toastCannotOpenExternal() {
+        toast("无法打开：获取不到文件路径，可复制到 ${store.dirHint()} 后打开", Toast.LENGTH_LONG)
     }
 
     /**
@@ -226,67 +249,36 @@ class MainActivity : Activity() {
 
     /**
      * 从外部 ACTION_VIEW 的 Uri 打开 .md：
-     * - 能解析出真实文件路径时**原地打开**（直接读写原文件，不复制、不改动文件名）；
-     * - 解析不出真实路径（如某些 FileProvider 的 content://）才退回到 imported 子文件夹的副本。
+     * - 还原出真实路径并归一化：落在文档目录内按原程序内部文档打开，目录外原地读写；
+     * - 还原不出真实路径或读不了时返回 null（不复制副本，由调用方提示无法打开）。
      */
-    private fun openExternal(uri: Uri): File {
-        val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
-        val resolved = resolveRealFile(uri)
-        Log.i("momoda", "外部打开 uri=$uri, docId=$docId, mime=${intent?.type}, resolved=${resolved?.absolutePath}")
-        return resolved ?: importUri(uri)
-    }
+    private fun openExternal(uri: Uri): File? =
+        runCatching { resolveRealFile(uri) }.getOrNull()
+            ?.let { store.normalizeExternal(it) }
+            ?.takeIf { it.isFile && it.canRead() }
 
-    /** 尽量把 Uri 还原成真实可读写的文件：file:// 直接取；content:// 先查 MediaStore 的 _data，再试 SAF 的 DocumentId。 */
+    /** 尽量把 Uri 还原成真实可读的 .md：file:// 直接取；content:// 先查 MediaStore 的 _data，再解析白名单 provider 的 DocumentId。 */
     private fun resolveRealFile(uri: Uri): File? {
-        if (uri.scheme == "file") return uri.path?.let(::File)?.takeIf { it.isFile }
-        if (uri.scheme == "content") {
-            // MediaStore（content://media/external/file/429）：不是 DocumentsProvider，getDocumentId 会抛异常；
-            // 直接查 _data 列拿到真实路径（Android 10/11 上需要 MANAGE_EXTERNAL_STORAGE，本应用已申请）
-            if (uri.authority == MediaStore.AUTHORITY) {
-                val data = runCatching {
-                    contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use { c ->
+        fun File.readableMd() = isFile && canRead() && name.endsWith(".md", ignoreCase = true)
+        return when (uri.scheme) {
+            "file" -> uri.path?.let(::File)?.takeIf { it.readableMd() }
+            "content" -> {
+                val sharedRoot = Environment.getExternalStorageDirectory()
+                if (uri.authority == MediaStore.AUTHORITY) {
+                    // MediaStore（content://media/external/file/429）：不是 DocumentsProvider，getDocumentId 会抛异常；
+                    // 直接查 _data 列拿到真实路径（Android 10/11 上需要 MANAGE_EXTERNAL_STORAGE，本应用已申请）
+                    val data = contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use { c ->
                         val i = c.getColumnIndex(MediaStore.MediaColumns.DATA)
                         if (i >= 0 && c.moveToFirst()) c.getString(i) else null
                     }
-                }.getOrNull()
-                if (!data.isNullOrBlank()) return File(data).takeIf { it.isFile }
+                    data?.let(::File)?.takeIf { it.readableMd() }
+                } else if (uri.authority in DocPaths.ALLOWED_AUTHORITIES) {
+                    val id = DocumentsContract.getDocumentId(uri) ?: return null
+                    DocPaths.fileFromDocumentId(id, sharedRoot)?.takeIf { it.readableMd() }
+                } else null
             }
-            val id = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return null
-            // Downloads provider 的 raw:/storage/... 直接就是真实路径
-            if (id.startsWith("raw:")) return File(id.removePrefix("raw:")).takeIf { it.isFile }
-            // 外部存储 SAF（primary:Documents/xxx.md），在 MANAGE_EXTERNAL_STORAGE 下可解析
-            val colon = id.indexOf(':')
-            if (colon > 0) {
-                val storage = id.substring(0, colon)
-                val rel = id.substring(colon + 1)
-                // 华为「文档」分类的 home: 前缀，真实根目录是 /storage/emulated/0/documents/
-                val root = when (storage) {
-                    "primary" -> Environment.getExternalStorageDirectory()
-                    "home" -> File(Environment.getExternalStorageDirectory(), "documents")
-                    else -> File("/storage/$storage")
-                }
-                return File(root, rel).takeIf { it.isFile }
-            }
+            else -> null
         }
-        return null
-    }
-
-    /** 兜底：把无法解析真实路径的 Uri 导入一份 .md 到文档目录的 imported 子文件夹。 */
-    private fun importUri(uri: Uri): File {
-        val rawName = queryDisplayName(uri) ?: "imported.md"
-        var name = rawName.substringAfterLast('/').ifBlank { "imported.md" }
-        if (!name.endsWith(".md", ignoreCase = true)) name += ".md"
-        val folder = File(store.dir, "imported").apply { mkdirs() }
-        val dest = File(folder, Titles.uniqueFileName(name.substringBeforeLast(".md")) { File(folder, it).exists() })
-        when (uri.scheme) {
-            "file" -> File(uri.path ?: error("file uri 无路径")).copyTo(dest, overwrite = true)
-            else -> contentResolver.openInputStream(uri)!!.use { input ->
-                FileOutputStream(dest).use { out -> input.copyTo(out) }
-            }
-        }
-        store.saveCursor(dest, 0) // 导入的是既有笔记，首次打开从开头看起
-        store.noteExternalImport()
-        return dest
     }
 
     private fun queryDisplayName(uri: Uri): String? = runCatching {
@@ -387,7 +379,7 @@ class MainActivity : Activity() {
         // 刚从系统设置授权回来：把文档搬到 Documents/momoda，并重新打开
         if (store.refreshLocation()) {
             loadDoc(store.openLastOrCreate())
-            toast("文档已移到 ${store.dir.absolutePath.removePrefix("/storage/emulated/0/")}")
+            toast("文档已移到 ${store.dirHint()}")
         } else if (::doc.isInitialized && !dirty && store.changedOnDisk(doc)) {
             // 离开期间文档被别的程序改过，而我们没有未保存的修改：直接载入新版本
             if (doc.exists()) loadDoc(doc) else loadDoc(store.openLastOrCreate())
@@ -403,6 +395,8 @@ class MainActivity : Activity() {
         eink.leave()
         handler.removeCallbacks(clockRunnable)
         save()
+        // 冷启动时所有文档都读不出来（存储不可用）会没有当前文档：下面的 doc 都不能碰
+        if (!::doc.isInitialized) return
         // 离开 App 也算“离开文档”：文件名跟上标题（外部文件不改原名）
         if (store.isInside(doc)) doc = store.syncNameWithTitle(doc, editor.text.toString(), docFollowsTitle)
         store.lastDocName = store.key(doc)
@@ -447,20 +441,48 @@ class MainActivity : Activity() {
 
     /** 切换到另一篇文档：先“离开”当前文档（保存、改名、清理空文档）。 */
     private fun open(file: File) {
-        if (::doc.isInitialized && file != doc) {
-            val left = leaveCurrent()
-            if (left != null) store.previousDocName = store.key(left)
+        var left: File? = null
+        if (::doc.isInitialized) {
+            if (file == doc) {
+                // 重复打开同一篇（例如从文件管理器又点了一次当前文档）：先把没保存的字存下来再重读，
+                // 存不上就留在当前文档，不能用磁盘上的内容覆盖编辑器里的字
+                save()
+                if (dirty) { toast("保存失败，未重新载入"); return }
+            } else {
+                left = leaveCurrent()
+                if (left != null) store.previousDocName = store.key(left)
+            }
         }
-        loadDoc(file)
+        if (loadDoc(file)) return
+        // 文件读不出来：有当前文档就留在当前文档（离开时改过名要跟着更新）；冷启动则回退到上次的文档
+        if (::doc.isInitialized) {
+            when {
+                left != null -> { doc = left; store.lastDocName = store.key(left) }
+                !doc.exists() -> runCatching { loadDoc(store.openLastOrCreate()) }
+            }
+            toast("无法打开文件")
+            return
+        }
+        toast("无法打开文件，已打开上次的文档")
+        // 冷启动：上次的文档也读不出来就新建一篇，尽量保证一定有文档可写（都失败时 doc 仍未初始化，
+        // 生命周期里对 doc 的使用都做了 ::doc.isInitialized 判断）
+        val candidates = listOfNotNull(
+            runCatching { store.openLastOrCreate() }.getOrNull(),
+            runCatching { store.create() }.getOrNull(),
+        ).filter { it != file }
+        candidates.firstOrNull { loadDoc(it) }
     }
 
     /** 当前文档的文件名是不是墨墨打起的（打开时判断）：是的话离开时文件名跟着标题改，别的应用起的名字不动。 */
     private var docFollowsTitle = false
 
-    private fun loadDoc(file: File) {
+    private fun loadDoc(file: File): Boolean {
+        val text = runCatching { store.read(file) }.getOrElse { e ->
+            Log.e("momoda", "读取失败 ${file.absolutePath}", e)
+            return false
+        }
         doc = file
         store.lastDocName = store.key(file)
-        val text = store.read(file)
         docFollowsTitle = store.isInside(file) && store.namedByMomoda(file, text)
         editor.load(text)
         dirty = false
@@ -474,6 +496,7 @@ class MainActivity : Activity() {
             if (store.isEmptyDoc(editor.text.toString())) vim.startInsert() else vim.afterExternalChange()
         }
         refreshChrome()
+        return true
     }
 
     /** 返回离开后的文件；空文档会被删掉，返回 null。外部文件只保存，绝不删除或改名。 */
@@ -538,6 +561,7 @@ class MainActivity : Activity() {
     private fun newDoc() = open(store.create())
 
     private fun switchToPrevious() {
+        if (!::doc.isInitialized) return
         val prev = store.previousDocName?.let { store.fileFor(it) }?.takeIf { it.exists() && it != doc }
         if (prev == null) { toast("没有上一篇"); return }
         open(prev)
@@ -552,6 +576,7 @@ class MainActivity : Activity() {
     private fun showSwitcher() = freshThen(::showSwitcherNow)
 
     private fun showSwitcherNow() {
+        if (!::doc.isInitialized) return
         save()
         val files = store.list()
         val items = files.map { f ->
@@ -573,6 +598,7 @@ class MainActivity : Activity() {
 
     /** 修改标题：改的是首行，文件名随之更新。 */
     private fun renameTitle() {
+        if (!::doc.isInitialized) return
         val t = editor.text
         val firstLineEnd = t.indexOf('\n').let { if (it < 0) t.length else it }
         val firstLine = t.subSequence(0, firstLineEnd).toString()
@@ -591,6 +617,7 @@ class MainActivity : Activity() {
     private fun showManager() = freshThen(::showManagerNow)
 
     private fun showManagerNow() {
+        if (!::doc.isInitialized) return
         save()
         DocManagerPanel(this, store, font, current = { doc }, actions = object : DocManagerPanel.Actions {
             override fun open(file: File) { if (file != doc) this@MainActivity.open(file) }
@@ -632,7 +659,7 @@ class MainActivity : Activity() {
             InkItem("去授权", "推荐：卸载 App 也不会丢文档"),
             InkItem("暂不", "先存在 App 内部，之后可在命令面板里授权"),
         )
-        InkList.show(this, "把文档存到 Documents/momoda？", options, font, searchHint = null, onDismiss = ::returnToEditor) { i ->
+        InkList.show(this, "把文档存到 ${DocStore.publicDirHint()}？", options, font, searchHint = null, onDismiss = ::returnToEditor) { i ->
             if (i == 0) requestStorageAccess()
         }
     }
@@ -808,7 +835,7 @@ class MainActivity : Activity() {
         add(Command("capslock", "CapsLock 映射", "改成 Ctrl", ::showCapsLockGuide))
         add(Command("help", "帮助", "Ctrl+/ · 快捷键、诊断", ::showHelp))
         if (eink.vendor != null) add(Command("refresh", "清除残影", "Ctrl+Shift+E", ::refreshScreen))
-        if (!store.isPublic) add(Command("access", "授权存储", "存到 Documents/momoda", ::requestStorageAccess))
+        if (!store.isPublic) add(Command("access", "授权存储", "存到 ${DocStore.publicDirHint()}", ::requestStorageAccess))
         updates.latest?.let { r -> add(Command("install-update", "安装 ${r.version}", "从 GitHub 下载") { installUpdate(r) }) }
         // 软键盘（Ctrl+Shift+K）、调试面板（Ctrl+Shift+D）、延迟测量（Ctrl+Shift+L）只留快捷键，见帮助
     }
@@ -935,6 +962,7 @@ class MainActivity : Activity() {
     }
 
     private fun deleteDoc() {
+        if (!::doc.isInitialized) return
         if (!store.isInside(doc)) { toast("外部文件请到原位置删除"); return }
         // 先保存：回收站里应当是删除时屏幕上的样子，包括最后 800ms 内打的字
         save()
@@ -1372,6 +1400,7 @@ class MainActivity : Activity() {
 
     /** 同步改动了本地文件：当前文档被删就换一篇；没有未保存修改就载入新版本。 */
     private fun afterExternalChange() {
+        if (!::doc.isInitialized) return
         // 还有没保存的字：先保存。文件被同步改过或移走时，save() 会把编辑器里的版本另存一份
         store.movedTo(doc)?.let { doc = it; store.lastDocName = store.key(it) }
         if (dirty) save()
@@ -1527,13 +1556,13 @@ class MainActivity : Activity() {
             appendLine("实体键盘 ${if (hardKb) "是" else "否"}　vim ${if (vim.enabled) vim.mode else "关"}")
             appendLine("冷启动 ${coldStartMs}ms　字体加载 ${fontLoadMs}ms")
             appendLine("按键→重绘 ${editor.lastLatencyMs}ms（均值 ${"%.0f".format(editor.avgLatencyMs)}ms）")
-            appendLine("文件 ${doc.absolutePath}")
+            appendLine("文件 ${if (::doc.isInitialized) doc.absolutePath else "（无）"}")
             appendLine("──")
             KeyLog.lines.forEach { appendLine(it) }
         }.trimEnd()
     }
 
-    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    private fun toast(msg: String, duration: Int = Toast.LENGTH_SHORT) = Toast.makeText(this, msg, duration).show()
 }
 
 /** 停笔多久后自动同步（有没传上去的改动时）。 */
