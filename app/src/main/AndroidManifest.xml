@@ -34,6 +34,27 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- 从文件管理器的「打开方式」接收外部 .md：
+                 1) content://（华为/SAF 等主流）：放宽 MIME，含华为把 .md 当未知类型时给的 application/octet-stream；
+                    收到后在 MainActivity 里按 DisplayName 校验 .md 后缀，避免误开其他文件 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:mimeType="text/markdown" />
+                <data android:mimeType="text/x-markdown" />
+                <data android:mimeType="text/plain" />
+                <data android:mimeType="text/*" />
+                <data android:mimeType="application/octet-stream" />
+            </intent-filter>
+            <!-- 2) file://（旧式文件管理器）：按 .md 后缀匹配；声明 */* 才能接收带 MIME 的 Intent -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="file" android:host="*" android:pathPattern=".*\\.md" />
+                <data android:scheme="file" android:host="*" android:pathPattern=".*\\.MD" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
         </activity>
 
         <!-- 实体键盘布局：在系统设置里选用后，CapsLock 在系统层面就是 Ctrl，不会切换大写锁定 -->

@@ -51,10 +51,20 @@ class DocStore(private val context: Context) {
         .sortedByDescending { it.lastModified() }
         .toList()
 
-    /** 文档相对文档目录的路径，例如 `notes/1104/会议.md`；根目录下的就是文件名。 */
-    fun key(file: File): String = file.relativeTo(dir).invariantSeparatorsPath
+    /** 文档相对文档目录的路径，例如 `notes/1104/会议.md`；根目录下的就是文件名。
+     *  目录外的外部文件用 `@ext:` + 绝对路径作 key，避免 `../` 污染偏好设置。 */
+    fun key(file: File): String = DocPaths.key(file, dir)
 
-    fun fileFor(key: String): File = File(dir, key)
+    /** 是否位于文档目录 [dir] 之内（true=墨墨打自己的文档，false=外部原地打开的文件）。 */
+    fun isInside(file: File): Boolean = DocPaths.isInside(file, dir)
+
+    fun fileFor(key: String): File = DocPaths.fileFor(key, dir)
+
+    /** 归一化外部传入的路径；落在文档目录内的会换算成目录内的标准路径（见 [DocPaths.normalizeExternal]）。 */
+    fun normalizeExternal(file: File): File = DocPaths.normalizeExternal(file, dir)
+
+    /** 给用户看的文档目录位置：公开目录显示相对共享存储的路径（如 Documents/momoda），私有目录显示绝对路径。 */
+    fun dirHint(): String = if (isPublic) publicDirHint() else dir.absolutePath
 
     /** 文档所在的文件夹（相对路径，根目录是空字符串）。 */
     fun folderOf(file: File): String = file.parentFile?.relativeTo(dir)?.invariantSeparatorsPath.orEmpty()
@@ -118,7 +128,8 @@ class DocStore(private val context: Context) {
             tmp.delete()
         }
         known.remember(file.absolutePath, file.lastModified(), text)
-        changed()
+        // 只有文档目录内的写入才算本地改动；外部文件原地保存不触发同步
+        if (isInside(file)) changed()
     }
 
     /**
@@ -267,7 +278,7 @@ class DocStore(private val context: Context) {
     fun mostRecent(): File? = list().firstOrNull { it != File(dir, Prompts.FILE_NAME) }
 
     fun openLastOrCreate(): File {
-        val file = lastDocName?.let { File(dir, it) }?.takeIf { it.isFile }
+        val file = lastDocName?.let { fileFor(it) }?.takeIf { it.isFile }
             ?: mostRecent()
             ?: (if (welcomed) null else createWelcome())
             ?: create()
@@ -386,7 +397,14 @@ class DocStore(private val context: Context) {
             return dst
         }
 
-        fun publicDir() = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "momoda")
+        /** 公开文档目录名；所有用户可见提示都从 [publicDirHint] 派生，改目录名时不会与实际位置不一致。 */
+        const val PUBLIC_DIR_NAME = "momoda"
+
+        fun publicDir() = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), PUBLIC_DIR_NAME)
+
+        /** 公开文档目录相对共享存储根的显示路径，例如 Documents/momoda。 */
+        fun publicDirHint(): String =
+            publicDir().absolutePath.removePrefix(Environment.getExternalStorageDirectory().absolutePath + File.separator)
 
         fun hasPublicAccess(context: Context): Boolean =
             if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()

@@ -2,6 +2,8 @@
 
 为 Android 墨水屏设计、为中文优化的沉浸式写作应用。即开即打，全键盘操作。
 
+可以从文件管理器的「打开方式」直接打开外部 `.md`：能获取真实路径时原地读写（位于 `Documents/momoda/` 内的按文档库文档打开），获取不到时提示无法打开，不复制副本。
+
 > 官网：[momoda.zhixian.io](https://momoda.zhixian.io)。设计见 [DESIGN.md](DESIGN.md)，开发记录见 docs/。
 
 ## 推荐输入法
